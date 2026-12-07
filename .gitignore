@@ -1,3 +1,5 @@
 *.app/
 .DS_Store
 main.swift.v*
+build.log
+rebuild.command

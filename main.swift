@@ -56,7 +56,7 @@ func formatTime(_ s: Double?) -> String {
 
 enum Waveform {
     // Peak per bin, max |sample| across channels. Decodes the whole file once.
-    static func peaks(of url: URL, bins: Int = 1200) -> [Float]? {
+    static func peaks(of url: URL, bins: Int = 1200, isCancelled: () -> Bool = { false }) -> [Float]? {
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
         let total = file.length
         guard total > 0 else { return nil }
@@ -67,6 +67,7 @@ enum Waveform {
         var frameIndex: Int64 = 0
         let channels = Int(format.channelCount)
         while frameIndex < total {
+            if isCancelled() { return nil }
             do { try file.read(into: buf, frameCount: chunk) } catch { break }
             let n = Int(buf.frameLength)
             if n == 0 { break }
@@ -139,6 +140,51 @@ enum FolderScanner {
         let perm = isPerm(ns) || ((ns.userInfo[NSUnderlyingErrorKey] as? NSError).map(isPerm) ?? false)
         return Failure(message: perm ? "No access to this folder" : ns.localizedDescription, isPermission: perm)
     }
+}
+
+/// Set from the main thread, read by a background job between chunks.
+final class CancelFlag {
+    var cancelled = false
+}
+
+/// One FSEvents stream for the whole folder tree (no per-folder file descriptors).
+/// Reports file-level events with their flags, coalesced over `latency` seconds.
+final class FolderWatcher {
+    typealias Handler = ([(path: String, flags: UInt32)]) -> Void
+    private var stream: FSEventStreamRef?
+    fileprivate let handler: Handler
+
+    init(path: String, latency: Double = 0.5, handler: @escaping Handler) {
+        self.handler = handler
+        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                       retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+            guard let info = info else { return }
+            let watcher = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
+            let list = unsafeBitCast(paths, to: NSArray.self)
+            var events: [(path: String, flags: UInt32)] = []
+            for i in 0..<count {
+                if let p = list[i] as? String { events.append((path: p, flags: flags[i])) }
+            }
+            watcher.handler(events)
+        }
+        let createFlags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents)
+        guard let s = FSEventStreamCreate(kCFAllocatorDefault, callback, &ctx, [path] as CFArray,
+                                          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), latency, createFlags) else { return }
+        FSEventStreamSetDispatchQueue(s, DispatchQueue.main)
+        FSEventStreamStart(s)
+        stream = s
+    }
+
+    func stop() {
+        guard let s = stream else { return }
+        FSEventStreamStop(s)
+        FSEventStreamInvalidate(s)
+        FSEventStreamRelease(s)
+        stream = nil
+    }
+
+    deinit { stop() }
 }
 
 final class WaveformView: NSView {
@@ -250,7 +296,13 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
     private var player: AVAudioPlayer?
     private var playingURL: URL?
     private var timer: Timer?
-    private var watcher: DispatchSourceFileSystemObject?
+    private var watcher: FolderWatcher?
+    private var waveformCancel: CancelFlag?
+    private let waveformQueue = DispatchQueue(label: "sabro.waveform", qos: .userInitiated)
+    private let durationQueue = DispatchQueue(label: "sabro.durations", qos: .utility)
+    private var durationFailed = Set<String>()
+    private var durationLoading = false
+    private static let peakCacheLimit = 300
     private var rescanWork: DispatchWorkItem?
 
     private let dateFormatter: DateFormatter = {
@@ -443,36 +495,68 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
     }
 
     private func loadMissingDurations() {
-        let missing = all.filter { $0.duration == nil }.map { $0.url }
+        guard !durationLoading else { return }  // the running job re-checks when it finishes
+        let missing = all.filter { $0.duration == nil && !durationFailed.contains($0.url.path) }.map { $0.url }
         guard !missing.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        durationLoading = true
+        durationQueue.async { [weak self] in
             var found: [String: Double] = [:]
-            for u in missing {
-                if let d = AudioInfo.duration(of: u) { found[u.path] = d }
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                for (k, v) in found { self.durationCache[k] = v }
-                for i in self.all.indices where self.all[i].duration == nil {
-                    self.all[i].duration = self.durationCache[self.all[i].url.path]
+            var failed: [String] = []
+            for (i, u) in missing.enumerated() {
+                if let d = AudioInfo.duration(of: u) { found[u.path] = d } else { failed.append(u.path) }
+                let last = i == missing.count - 1
+                if last || found.count + failed.count >= 300 {
+                    let batch = found, bad = failed
+                    found = [:]
+                    failed = []
+                    DispatchQueue.main.async { [weak self] in self?.applyDurations(batch, failed: bad, done: last) }
                 }
-                self.applyFilterAndSort()
+            }
+        }
+    }
+
+    private func applyDurations(_ found: [String: Double], failed: [String], done: Bool) {
+        durationCache.merge(found) { _, new in new }
+        durationFailed.formUnion(failed)
+        for i in all.indices where all[i].duration == nil { all[i].duration = durationCache[all[i].url.path] }
+        for i in shown.indices where shown[i].duration == nil { shown[i].duration = durationCache[shown[i].url.path] }
+        if done {
+            durationLoading = false
+            loadMissingDurations()  // files that arrived while this job ran
+        }
+        if table.sortDescriptors.first?.key == "duration" {
+            if done { applyFilterAndSort() }
+        } else {
+            let col = table.column(withIdentifier: NSUserInterfaceItemIdentifier("duration"))
+            if col >= 0 && !shown.isEmpty {
+                table.reloadData(forRowIndexes: IndexSet(integersIn: 0..<shown.count), columnIndexes: IndexSet(integer: col))
             }
         }
     }
 
     private func watchFolder() {
-        watcher?.cancel()
-        watcher = nil
-        let fd = open(folder.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
-        src.setEventHandler { [weak self] in
-            DispatchQueue.main.async { [weak self] in self?.scheduleRescan() }
+        watcher?.stop()
+        let root = folder.standardizedFileURL.path
+        let changeMask = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
+                                | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified)
+        let rescanMask = UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+        watcher = FolderWatcher(path: root) { [weak self] events in
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let recursive = self.subfolderToggle.state == .on
+                let relevant = events.contains { e in
+                    if e.flags & rescanMask != 0 { return true }
+                    guard e.flags & changeMask != 0 else { return false }  // e.g. xattr/tag-only changes
+                    let u = URL(fileURLWithPath: e.path)
+                    let ext = u.pathExtension.lowercased()
+                    let isDir = e.flags & UInt32(kFSEventStreamEventFlagItemIsDir) != 0
+                    if isDir { return recursive }
+                    guard AudioType.allExtensions.contains(ext) else { return false }
+                    return recursive || u.deletingLastPathComponent().standardizedFileURL.path == root
+                }
+                if relevant { self.scheduleRescan() }
+            }
         }
-        src.setCancelHandler { close(fd) }
-        src.resume()
-        watcher = src
     }
 
     private func scheduleRescan() {
@@ -688,19 +772,27 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
 
     private func loadWaveform(for url: URL) {
         waveformToken += 1
+        waveformCancel?.cancelled = true
         if let cached = peakCache[url.path] {
             waveform.isLoading = false
             waveform.peaks = cached
             return
         }
         let token = waveformToken
+        let flag = CancelFlag()
+        waveformCancel = flag
         waveform.peaks = []
         waveform.isLoading = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let p = Waveform.peaks(of: url) ?? []
+        waveformQueue.async { [weak self] in
+            if flag.cancelled { return }
+            let p = Waveform.peaks(of: url, isCancelled: { flag.cancelled }) ?? []
+            if flag.cancelled { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                if !p.isEmpty { self.peakCache[url.path] = p }
+                if !p.isEmpty {
+                    if self.peakCache.count >= Self.peakCacheLimit { self.peakCache.removeAll(keepingCapacity: true) }
+                    self.peakCache[url.path] = p
+                }
                 guard token == self.waveformToken else { return }
                 self.waveform.isLoading = false
                 self.waveform.peaks = p
@@ -860,6 +952,7 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
         timeLabel.stringValue = "0:00 / 0:00"
         playButton.title = "▶"
         waveformToken += 1
+        waveformCancel?.cancelled = true
         waveform.isLoading = false
         waveform.peaks = []
         waveform.progress = 0
