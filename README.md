@@ -32,6 +32,10 @@ open SABRO.app
 
 Saat pertama dibuka, macOS akan minta izin akses ke folder Downloads.
 
+### Lisensi
+
+MIT, lihat [LICENSE](LICENSE). Bebas dipakai, diubah, dan dibagikan, asal pemberitahuan hak cipta tetap disertakan.
+
 ---
 
 ## English
@@ -61,3 +65,7 @@ open SABRO.app
 ```
 
 On first launch macOS asks for access to the Downloads folder.
+
+### License
+
+MIT, see [LICENSE](LICENSE). Free to use, modify and share, as long as the copyright notice is kept.
