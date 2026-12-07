@@ -85,6 +85,62 @@ enum Waveform {
     }
 }
 
+enum FolderScanner {
+    struct Failure: Error {
+        let message: String
+        let isPermission: Bool
+    }
+    static let recursiveLimit = 20000
+    static let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .tagNamesKey]
+
+    static func scan(folder: URL, recursive: Bool, durations: [String: Double]) -> Result<[Track], Failure> {
+        let fm = FileManager.default
+        var urls: [URL]
+        do {
+            // Reading the top level first also surfaces a permission error in recursive mode.
+            urls = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
+                                              options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants, .skipsPackageDescendants])
+        } catch {
+            return .failure(describe(error))
+        }
+        if recursive {
+            urls = []
+            if let en = fm.enumerator(at: folder, includingPropertiesForKeys: keys,
+                                      options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+                for case let u as URL in en where AudioType.allExtensions.contains(u.pathExtension.lowercased()) {
+                    urls.append(u)
+                    if urls.count >= recursiveLimit { break }
+                }
+            }
+        }
+        let prefix = folder.standardizedFileURL.path + "/"
+        var result: [Track] = []
+        for u in urls where AudioType.allExtensions.contains(u.pathExtension.lowercased()) {
+            guard let v = try? u.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+            var name = u.deletingPathExtension().lastPathComponent
+            if recursive {
+                let rel = u.deletingPathExtension().standardizedFileURL.path
+                if rel.hasPrefix(prefix) { name = String(rel.dropFirst(prefix.count)) }
+            }
+            result.append(Track(url: u, name: name,
+                                modified: v.contentModificationDate ?? .distantPast,
+                                size: Int64(v.fileSize ?? 0), duration: durations[u.path],
+                                tags: v.tagNames ?? []))
+        }
+        return .success(result)
+    }
+
+    static func describe(_ error: Error) -> Failure {
+        func isPerm(_ e: NSError) -> Bool {
+            (e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoPermissionError)
+                || (e.domain == NSPOSIXErrorDomain && (e.code == Int(EPERM) || e.code == Int(EACCES)))
+        }
+        let ns = error as NSError
+        let perm = isPerm(ns) || ((ns.userInfo[NSUnderlyingErrorKey] as? NSError).map(isPerm) ?? false)
+        return Failure(message: perm ? "No access to this folder" : ns.localizedDescription, isPermission: perm)
+    }
+}
+
 final class WaveformView: NSView {
     var peaks: [Float] = [] { didSet { needsDisplay = true } }
     var progress: Double = 0 { didSet { if abs(progress - oldValue) > 0.0003 { needsDisplay = true } } }
@@ -176,6 +232,10 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
                                                  trackingMode: .selectAny, target: nil, action: nil)
     private let folderLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
+    private let subfolderToggle = NSButton(checkboxWithTitle: "Subfolders", target: nil, action: nil)
+    private let privacyButton = NSButton(title: "Open Privacy Settings…", target: nil, action: nil)
+    private var scanError: FolderScanner.Failure?
+    private var scanToken = 0
     private let playButton = NSButton(title: "▶", target: nil, action: nil)
     private let nowLabel = NSTextField(labelWithString: "Nothing playing")
     private let waveform = WaveformView()
@@ -234,7 +294,16 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
         typeControl.action = #selector(typeChanged(_:))
         typeControl.toolTip = "File types to list (pick any combination)"
 
-        let top = NSStackView(views: [chooseButton, refreshButton, typeControl, folderLabel, countLabel, searchField])
+        subfolderToggle.target = self
+        subfolderToggle.action = #selector(subfoldersChanged(_:))
+        subfolderToggle.state = UserDefaults.standard.bool(forKey: "recursive") ? .on : .off
+        subfolderToggle.toolTip = "Also list files inside subfolders (for sample packs)"
+        privacyButton.target = self
+        privacyButton.action = #selector(openPrivacySettings(_:))
+        privacyButton.isHidden = true
+
+        let top = NSStackView(views: [chooseButton, refreshButton, typeControl, subfolderToggle,
+                                      folderLabel, countLabel, privacyButton, searchField])
         top.orientation = .horizontal
         top.spacing = 8
 
@@ -349,21 +418,28 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
 
     private func scan() {
         folderLabel.stringValue = folder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .tagNamesKey]
-        let items = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants, .skipsPackageDescendants])) ?? []
-        var result: [Track] = []
-        for u in items where AudioType.allExtensions.contains(u.pathExtension.lowercased()) {
-            guard let v = try? u.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
-            result.append(Track(url: u, name: u.deletingPathExtension().lastPathComponent,
-                                modified: v.contentModificationDate ?? .distantPast,
-                                size: Int64(v.fileSize ?? 0), duration: durationCache[u.path],
-                                tags: v.tagNames ?? []))
+        scanToken += 1
+        let token = scanToken
+        let folder = self.folder
+        let recursive = subfolderToggle.state == .on
+        let durations = durationCache
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = FolderScanner.scan(folder: folder, recursive: recursive, durations: durations)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, token == self.scanToken else { return }
+                switch result {
+                case .success(let tracks):
+                    self.scanError = nil
+                    self.all = tracks
+                case .failure(let failure):
+                    self.scanError = failure
+                    self.all = []
+                }
+                self.privacyButton.isHidden = !(self.scanError?.isPermission ?? false)
+                self.applyFilterAndSort()
+                self.loadMissingDurations()
+            }
         }
-        all = result
-        applyFilterAndSort()
-        loadMissingDurations()
     }
 
     private func loadMissingDurations() {
@@ -436,7 +512,25 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
         table.selectRowIndexes(idx, byExtendingSelection: false)
         suppressAutoplay = false
 
-        countLabel.stringValue = q.isEmpty ? "\(typed.count) files" : "\(shown.count) / \(typed.count)"
+        if let err = scanError {
+            countLabel.stringValue = err.message
+            countLabel.textColor = .systemRed
+            countLabel.toolTip = err.isPermission
+                ? "macOS blocked SABRO from reading this folder. Allow it in Privacy & Security → Files and Folders (or Full Disk Access), then press Refresh."
+                : err.message
+            return
+        }
+        countLabel.textColor = .secondaryLabelColor
+        var text = q.isEmpty ? "\(typed.count) files" : "\(shown.count) / \(typed.count)"
+        var hidden: [String] = []
+        for (i, g) in AudioType.groups.enumerated() where !typeControl.isSelected(forSegment: i) {
+            let n = all.filter { g.exts.contains($0.ext) }.count
+            if n > 0 { hidden.append("\(n) \(g.label)") }
+        }
+        if !hidden.isEmpty { text += " · " + hidden.joined(separator: ", ") + " hidden" }
+        if all.count >= FolderScanner.recursiveLimit { text += " · first \(FolderScanner.recursiveLimit)" }
+        countLabel.stringValue = text
+        countLabel.toolTip = hidden.isEmpty ? nil : "Turn on the matching type buttons to list these files."
     }
 
     // MARK: - Table data / drag
@@ -902,6 +996,22 @@ final class MainController: NSViewController, NSTableViewDataSource, NSTableView
         var set = Set<String>()
         for (i, g) in AudioType.groups.enumerated() where typeControl.isSelected(forSegment: i) { set.formUnion(g.exts) }
         return set
+    }
+
+    @objc private func subfoldersChanged(_ sender: Any?) {
+        UserDefaults.standard.set(subfolderToggle.state == .on, forKey: "recursive")
+        scan()
+    }
+
+    @objc private func openPrivacySettings(_ sender: Any?) {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            "x-apple.systempreferences:com.apple.preference.security",
+        ]
+        for c in candidates {
+            if let url = URL(string: c), NSWorkspace.shared.open(url) { return }
+        }
     }
 
     @objc private func typeChanged(_ sender: Any?) {
